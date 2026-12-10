@@ -53,6 +53,83 @@ def test_diario_das_seis_usa_o_arquivo_do_dia_anterior():
     assert chosen[0][1].path == "ontem.json"
 
 
+def test_colheita_baixa_so_o_periodo_atual():
+    from datetime import datetime
+
+    from forti_report.services.harvest import reports_for_generation
+
+    when = datetime(2026, 12, 9, 17, 0, tzinfo=TZ)
+    reports = [
+        {"tid": "antigo", "name": "MENSAL-RELATÓRIO DE ENDPOINT-fw-a", "title": "MENSAL-RELATÓRIO DE ENDPOINT", "period-end": "2026/11/07 23:59"},
+        {"tid": "cas", "name": "MENSAL-RELATÓRIO DE ENDPOINT-fw-cas", "title": "MENSAL-RELATÓRIO DE ENDPOINT", "period-end": "2026/12/07 23:59"},
+        {"tid": "grs", "name": "MENSAL-RELATÓRIO DE ENDPOINT-fw-grs", "title": "MENSAL-RELATÓRIO DE ENDPOINT", "period-end": "2026/12/07 23:59"},
+        {"tid": "diario", "name": "RELATÓRIO DIÁRIO DE CONFIGURAÇÕES-x", "title": "RELATÓRIO DIÁRIO DE CONFIGURAÇÕES", "period-end": "2026/12/08 23:59"},
+    ]
+    picked = reports_for_generation(reports, ("mensal",), when)
+    assert {item["tid"] for item in picked} == {"cas", "grs"}
+
+
+def test_diario_e_semanal_guardam_todos_os_dispositivos_do_periodo():
+    from forti_report.services.consolidated import _dailies_in_window
+
+    when = datetime(2026, 12, 10, 10, 0, tzinfo=TZ)
+    diario = [
+        HarvestItemRef("diario", "RELATÓRIO DIÁRIO DE CONFIGURAÇÕES", "fw-cas-cruz-azul-colegio", datetime.strptime("2026-12-09", "%Y-%m-%d").date(), "cas.json", "cas.json"),
+        HarvestItemRef("diario", "RELATÓRIO DIÁRIO DE CONFIGURAÇÕES", "fw-grs-cruz-azul-guarulhos", datetime.strptime("2026-12-09", "%Y-%m-%d").date(), "grs.json", "grs.json"),
+        HarvestItemRef("diario", "RELATÓRIO DIÁRIO DE CONFIGURAÇÕES", "hafw-spo-cruz-azul-matriz", datetime.strptime("2026-12-08", "%Y-%m-%d").date(), "ontem.json", "ontem.json"),
+    ]
+    semanal = [
+        HarvestItemRef("semanal", "SEMANAL-RELATÓRIO DE ENDPOINT", "fw-cas-cruz-azul-colegio", datetime.strptime("2026-12-03", "%Y-%m-%d").date(), "e1.json", "e1.json"),
+        HarvestItemRef("semanal", "SEMANAL-RELATÓRIO DE ENDPOINT", "fw-grs-cruz-azul-guarulhos", datetime.strptime("2026-12-03", "%Y-%m-%d").date(), "e2.json", "e2.json"),
+        HarvestItemRef("semanal", "SEMANAL-RELATÓRIO DE ENDPOINT", "fw-cas-cruz-azul-colegio", datetime.strptime("2026-11-26", "%Y-%m-%d").date(), "velho.json", "velho.json"),
+    ]
+    chosen, _dailies = select_for_cycle(diario + semanal, "diario", when)
+    daily_files = [item for _layout, item in chosen if item]
+    assert [item.device for item in daily_files] == [
+        "fw-cas-cruz-azul-colegio",
+        "fw-grs-cruz-azul-guarulhos",
+    ]
+    chosen, _dailies = select_for_cycle(diario + semanal, "semanal", when)
+    endpoint = [item.device for layout, item in chosen if item and "ENDPOINT" in layout.prefix]
+    assert endpoint == ["fw-cas-cruz-azul-colegio", "fw-grs-cruz-azul-guarulhos"]
+    kept = _dailies_in_window(diario, None, None)
+    assert [item.path for item in kept] == ["ontem.json", "cas.json", "grs.json"]
+
+
+def test_mesmo_periodo_entra_com_todos_os_dispositivos():
+    when = datetime(2026, 12, 9, 10, 0, tzinfo=TZ)
+    antigo = HarvestItemRef(
+        cycle="mensal",
+        prefix="MENSAL-RELATÓRIO DE ENDPOINT",
+        device="fw-cas-cruz-azul-colegio",
+        period_end=datetime.strptime("2026-11-07", "%Y-%m-%d").date(),
+        path="antigo.json",
+        name="antigo.json",
+    )
+    campinas = HarvestItemRef(
+        cycle="mensal",
+        prefix="MENSAL-RELATÓRIO DE ENDPOINT",
+        device="fw-cas-cruz-azul-colegio",
+        period_end=datetime.strptime("2026-12-07", "%Y-%m-%d").date(),
+        path="campinas.json",
+        name="campinas.json",
+    )
+    guarulhos = HarvestItemRef(
+        cycle="mensal",
+        prefix="MENSAL-RELATÓRIO DE ENDPOINT",
+        device="fw-grs-cruz-azul-guarulhos",
+        period_end=datetime.strptime("2026-12-07", "%Y-%m-%d").date(),
+        path="guarulhos.json",
+        name="guarulhos.json",
+    )
+    chosen, _dailies = select_for_cycle([campinas, guarulhos, antigo], "mensal", when)
+    endpoint = [item for layout, item in chosen if item and layout.prefix == "MENSAL-RELATÓRIO DE ENDPOINT"]
+    assert [item.device for item in endpoint] == [
+        "fw-cas-cruz-azul-colegio",
+        "fw-grs-cruz-azul-guarulhos",
+    ]
+
+
 def test_semana_encerra_no_domingo_anterior():
     monday = datetime(2026, 10, 12, 6, 0, tzinfo=TZ)
     assert completed_week(monday) == (

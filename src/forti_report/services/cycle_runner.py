@@ -74,7 +74,7 @@ def run_due_cycles(
         try:
             from forti_report.services.harvest import harvest_reports
 
-            harvest_reports(settings, days=90)
+            harvest_reports(settings, days=90, cycles=tuple(pending), when=moment)
             refreshed = True
         except Exception as exc:
             logger.warning("Colheita antes do consolidado falhou: %s", exc)

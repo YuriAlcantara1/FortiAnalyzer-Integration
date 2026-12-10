@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Protocol
 from zoneinfo import ZoneInfo
@@ -40,6 +41,31 @@ def figure_for_chart(table: ChartLike) -> go.Figure | None:
     if table.kind == "stackbar":
         return _stacked_bars(table)
     return _bars(table)
+
+
+@contextmanager
+def kaleido_session():
+    """Um navegador para todos os gráficos. Abrir um por gráfico trava a montagem."""
+    started = False
+    try:
+        import kaleido
+
+        server = kaleido._global_server
+        if not server.is_running():
+            kaleido.start_sync_server(silence_warnings=True)
+            started = True
+    except Exception:
+        started = False
+    try:
+        yield
+    finally:
+        if started:
+            try:
+                import kaleido
+
+                kaleido.stop_sync_server(silence_warnings=True)
+            except Exception:
+                pass
 
 
 def render_faz_chart(table: ChartLike) -> tuple[bytes, int, int] | None:

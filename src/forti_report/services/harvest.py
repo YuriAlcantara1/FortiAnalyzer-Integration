@@ -8,7 +8,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -68,31 +68,112 @@ def classify_report(report: dict[str, Any]) -> HarvestLayout | None:
     return None
 
 
+_DATE_IN_TEXT = re.compile(r"(\d{4})[/-](\d{2})[/-](\d{2})")
+
+
+def report_period(report: dict[str, Any]) -> date | None:
+    text = str(report.get("period-end") or report.get("name") or "")
+    match = _DATE_IN_TEXT.search(text)
+    if not match:
+        return None
+    return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _content_limit(cycle: str, when: datetime) -> date:
+    from forti_report.services.cycle_schedule import closed_through, completed_week, previous_month
+
+    if cycle == "diario":
+        return closed_through(when)
+    if cycle == "semanal":
+        return completed_week(when)[1]
+    return previous_month(when)[1] if when.day == 1 else closed_through(when)
+
+
+def reports_for_generation(
+    reports: list[dict[str, Any]],
+    cycles: tuple[str, ...] | None,
+    when: datetime,
+) -> list[dict[str, Any]]:
+    """Arquivos do período atual de cada layout, mais os diários da semana no semanal."""
+    from forti_report.data.harvest_catalog import layouts_for
+    from forti_report.services.cycle_schedule import completed_week
+
+    wanted = cycles or ("diario", "semanal", "mensal")
+    classified: list[tuple[HarvestLayout, date, dict[str, Any]]] = []
+    for report in reports:
+        layout = classify_report(report)
+        period = report_period(report)
+        if layout is None or period is None:
+            continue
+        classified.append((layout, period, report))
+
+    chosen: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add(report: dict[str, Any]) -> None:
+        key = str(report.get("tid") or report.get("name") or "")
+        if not key or key in seen:
+            return
+        seen.add(key)
+        chosen.append(report)
+
+    for cycle in wanted:
+        limit = _content_limit(cycle, when)
+        for layout in layouts_for(cycle):
+            pool = [
+                (period, report)
+                for item_layout, period, report in classified
+                if item_layout.prefix == layout.prefix and period <= limit
+            ]
+            if not pool:
+                continue
+            latest = max(period for period, _report in pool)
+            for period, report in pool:
+                if period == latest:
+                    add(report)
+    if "semanal" in wanted:
+        start, end = completed_week(when)
+        for layout, period, report in classified:
+            if layout.cycle == "diario" and start <= period <= end:
+                add(report)
+    return chosen
+
+
 def harvest_reports(
     settings: Settings,
     *,
     days: int = 90,
+    cycles: tuple[str, ...] | None = None,
+    when: datetime | None = None,
     on_saved: Callable[[HarvestItem], None] | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
 ) -> HarvestResult:
-    """Lista o período, baixa JSON (ou XML) de cada layout do catálogo e grava o índice."""
+    """Baixa só os arquivos que entram no PDF: o período mais recente de cada layout."""
     root = settings.output_dir / "colheita"
     root.mkdir(parents=True, exist_ok=True)
     result = HarvestResult(root=root)
+    moment = when or datetime.now()
 
     with FortiAnalyzerClient(settings) as client:
         client.login()
         service = ReportService(client, settings)
         reports = service.list_reports(days=days)
         result.listed = len(reports)
+        picked = reports_for_generation(reports, cycles, moment)
         for report in reports:
+            if classify_report(report) is None:
+                result.outside.append(_outside_row(report))
+        total = len(picked)
+        for index, report in enumerate(picked, start=1):
             layout = classify_report(report)
             if layout is None:
-                result.outside.append(_outside_row(report))
                 continue
+            name = str(report.get("name") or report.get("tid") or "relatório")
+            if on_progress:
+                on_progress(index, total, name)
             try:
                 item = _download_one(service, root, layout, report)
             except (FortiAnalyzerError, ValueError, OSError) as exc:
-                name = str(report.get("name") or report.get("tid") or "relatório")
                 result.errors.append(f"{layout.prefix}: {name}: {exc}")
                 continue
             if item:
@@ -181,7 +262,11 @@ def _file_stem(device: str, report: dict[str, Any], tid: str) -> str:
     period = str(report.get("period-end") or "")
     match = re.search(r"(\d{4})[/-](\d{2})[/-](\d{2})", period)
     day = f"{match.group(1)}-{match.group(2)}-{match.group(3)}" if match else "sem-data"
-    return f"{_safe_part(device)}__{day}__{tid[:8]}"
+    part = _safe_part(device)
+    # Vários hostnames no mesmo arquivo estouram o limite de caminho do Windows.
+    if len(part) > 40:
+        part = "varios-dispositivos"
+    return f"{part}__{day}__{tid[:8]}"
 
 
 def _existing_file(folder: Path, stem: str) -> Path | None:

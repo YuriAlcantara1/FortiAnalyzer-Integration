@@ -37,6 +37,9 @@ def test_data_com_barra_nao_vira_subpasta():
     assert "/" not in stem and "\\" not in stem
     assert "2026-10-13" in stem
     assert folder_name("RELATÓRIO DIÁRIO DE CONFIGURAÇÕES") == "RELATORIO_DIARIO_DE_CONFIGURACOES"
+    longo = _file_stem(",".join(f"fw-spo-cruz-azul-unidade-{i}" for i in range(20)), {"period-end": "2026/12/04"}, "04be1db4")
+    assert len(longo) < 80
+    assert longo.startswith("varios-dispositivos__")
 
 
 def test_relatorio_de_outro_layout_fica_de_fora():

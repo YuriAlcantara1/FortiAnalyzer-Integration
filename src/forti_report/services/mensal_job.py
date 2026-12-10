@@ -93,21 +93,31 @@ def _run_job(
     try:
         moment = datetime.now(ZoneInfo(settings.mensal_schedule_timezone))
         paths: list[Path] = []
+        total_cycles = max(len(reports), 1)
         for index, cycle in enumerate(reports):
             title = CYCLE_TITLES[cycle]
-            _emit(
-                record,
-                int(index * 90 / max(len(reports), 1)),
-                "pdf",
-                f"Montando {title}…",
-                phase="pdf",
-                phase_percent=10,
-            )
+            span = 90 / total_cycles
+            base = int(index * span)
+
+            def progress(percent: int, message: str, *, _base: int = base, _span: float = span) -> None:
+                overall = _base + int(_span * percent / 100)
+                _emit(
+                    record,
+                    overall,
+                    "pdf",
+                    message,
+                    phase="pdf",
+                    phase_percent=percent,
+                )
+
+            progress(8, f"Preparando {title}…")
             path = generate_consolidated(
                 settings,
                 cycle,
                 when=moment,
                 refresh=download and index == 0,
+                cycles=tuple(reports),
+                on_progress=progress,
             )
             paths.append(path)
             _emit(

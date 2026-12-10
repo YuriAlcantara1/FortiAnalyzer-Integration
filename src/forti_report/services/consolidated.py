@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 from reportlab.lib import colors
@@ -151,7 +152,12 @@ def select_for_cycle(
     cycle: str,
     when: datetime,
 ) -> tuple[list[tuple[HarvestLayout, HarvestItemRef | None]], list[HarvestItemRef]]:
-    """Um arquivo por layout do ciclo, mais os diários da semana quando o ciclo é semanal."""
+    """Todos os arquivos do período mais recente de cada layout.
+
+    Um layout com um arquivo entra uma vez. Vários dispositivos no mesmo
+    período entram todos. Sem arquivo, o layout fica marcado como ausente.
+    No semanal, os diários da semana encerrada acompanham a lista inteira.
+    """
     limit = _content_limit(cycle, when)
     chosen: list[tuple[HarvestLayout, HarvestItemRef | None]] = []
     for layout in layouts_for(cycle):
@@ -160,8 +166,14 @@ def select_for_cycle(
             for item in items
             if item.prefix == layout.prefix and item.period_end is not None and item.period_end <= limit
         ]
-        pool.sort(key=lambda item: item.period_end or date.min, reverse=True)
-        chosen.append((layout, pool[0] if pool else None))
+        if not pool:
+            chosen.append((layout, None))
+            continue
+        latest = max(item.period_end for item in pool if item.period_end is not None)
+        current = [item for item in pool if item.period_end == latest]
+        current.sort(key=lambda item: (item.device.lower(), item.name.lower(), item.path.lower()))
+        for item in current:
+            chosen.append((layout, item))
     dailies: list[HarvestItemRef] = []
     if cycle == "semanal":
         start, end = completed_week(when)
@@ -182,16 +194,37 @@ def generate_consolidated(
     *,
     when: datetime,
     refresh: bool = False,
+    cycles: tuple[str, ...] | None = None,
+    on_progress: Callable[[int, str], None] | None = None,
 ) -> Path:
-    """Monta o PDF do ciclo. `refresh` baixa de novo os 10 layouts antes de ler o índice."""
+    """Monta o PDF do ciclo. `refresh` baixa os arquivos desse período antes de ler o índice."""
     if cycle not in CYCLE_TITLES:
         raise ValueError(f"ciclo desconhecido: {cycle}")
+
+    def tell(percent: int, message: str) -> None:
+        if on_progress:
+            on_progress(percent, message)
+
     if refresh:
-        _refresh_harvest(settings)
+        tell(12, "Listando relatórios no FortiAnalyzer…")
+
+        def harvest_progress(index: int, total: int, _name: str) -> None:
+            tell(15 + int(40 * index / max(total, 1)), f"Baixando relatório {index} de {total}…")
+
+        _refresh_harvest(
+            settings,
+            cycles=cycles or (cycle,),
+            when=when,
+            on_progress=harvest_progress,
+        )
     items = load_harvest_items(settings)
     layouts, dailies = select_for_cycle(items, cycle, when)
     path = _output_path(settings, cycle, when)
-    _write_pdf(path, settings, cycle, when, layouts, dailies)
+
+    def pdf_progress(index: int, total: int, label: str) -> None:
+        tell(60 + int(35 * index / max(total, 1)), f"Montando {label} ({index} de {total})…")
+
+    _write_pdf(path, settings, cycle, when, layouts, dailies, on_progress=pdf_progress)
     return path
 
 
@@ -242,10 +275,16 @@ def _content_limit(cycle: str, when: datetime) -> date:
     return previous_month(when)[1] if when.day == 1 else closed_through(when)
 
 
-def _refresh_harvest(settings: Settings) -> None:
+def _refresh_harvest(
+    settings: Settings,
+    *,
+    cycles: tuple[str, ...] | None = None,
+    when: datetime | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> None:
     from forti_report.services.harvest import harvest_reports
 
-    harvest_reports(settings, days=90)
+    harvest_reports(settings, days=90, cycles=cycles, when=when, on_progress=on_progress)
 
 
 def _output_path(settings: Settings, cycle: str, when: datetime) -> Path:
@@ -260,6 +299,40 @@ def _output_path(settings: Settings, cycle: str, when: datetime) -> Path:
     return settings.output_dir / f"{cycle.upper()}_UNIFICADO_{stamp}.pdf"
 
 
+def _append_layout_sections(
+    content: list[Any],
+    entries: list[_Outline],
+    styles: dict[str, ParagraphStyle],
+    root: Path,
+    present: list[tuple[HarvestLayout, HarvestItemRef]],
+    copies: dict[str, int],
+    cycle: str,
+    on_progress: Callable[[int, int, str], None] | None,
+) -> None:
+    total = len(present)
+    for index, (layout, item) in enumerate(present, start=1):
+        if index > 1:
+            content.append(PageBreak())
+        heading = layout.prefix
+        if copies[layout.prefix] > 1 and item.device:
+            heading = f"{layout.prefix} — {item.device}"
+        if on_progress:
+            on_progress(index, total, heading)
+        _mark(entries, content, heading, 0)
+        content.append(Paragraph(_escape(heading), styles["section"]))
+        content.append(Paragraph(_file_caption(item), styles["meta"]))
+        kpis, tables = read_report(root / item.path)
+        content.extend(
+            _chart_flow(
+                kpis,
+                tables,
+                styles,
+                entries,
+                skip_config=cycle == "semanal",
+            )
+        )
+
+
 def _write_pdf(
     path: Path,
     settings: Settings,
@@ -267,6 +340,7 @@ def _write_pdf(
     when: datetime,
     layouts: list[tuple[HarvestLayout, HarvestItemRef | None]],
     dailies: list[HarvestItemRef],
+    on_progress: Callable[[int, int, str], None] | None = None,
 ) -> None:
     styles = _styles()
     root = harvest_root(settings)
@@ -284,22 +358,14 @@ def _write_pdf(
             content.append(Paragraph("O FortiAnalyzer ainda não gerou este layout.", styles["note"]))
         if present or (cycle == "semanal" and dailies):
             content.append(PageBreak())
-    for index, (layout, item) in enumerate(present):
-        if index:
-            content.append(PageBreak())
-        _mark(entries, content, layout.prefix, 0)
-        content.append(Paragraph(layout.prefix, styles["section"]))
-        content.append(Paragraph(_file_caption(item), styles["meta"]))
-        kpis, tables = read_report(root / item.path)
-        content.extend(
-            _chart_flow(
-                kpis,
-                tables,
-                styles,
-                entries,
-                skip_config=cycle == "semanal",
-            )
-        )
+    copies = {}
+    for layout, _item in present:
+        copies[layout.prefix] = copies.get(layout.prefix, 0) + 1
+    if present:
+        from forti_report.charts.faz_layout import kaleido_session
+
+        with kaleido_session():
+            _append_layout_sections(content, entries, styles, root, present, copies, cycle, on_progress)
     if cycle == "semanal":
         content.append(PageBreak())
         content.extend(_daily_summary(root, dailies, bounds, styles, entries))
@@ -527,9 +593,7 @@ def _daily_summary(
     entries: list[_Outline],
 ) -> list[Any]:
     start, end = bounds
-    chosen = _one_daily_per_day(dailies, root)
-    if start and end:
-        chosen = [item for item in chosen if item.period_end and start <= item.period_end <= end]
+    chosen = _dailies_in_window(dailies, start, end)
     window = _period_label("semanal", datetime.now(ZoneInfo("America/Sao_Paulo")), bounds)
     flow: list[Any] = []
     _mark(entries, flow, "Alterações do diário no período", 0)
@@ -538,10 +602,17 @@ def _daily_summary(
     if not chosen:
         flow.append(Paragraph("Nenhum diário desta semana foi colhido.", styles["note"]))
         return flow
+    per_day: dict[date, int] = {}
+    for item in chosen:
+        if item.period_end is not None:
+            per_day[item.period_end] = per_day.get(item.period_end, 0) + 1
     for item in chosen:
         day = item.period_end.strftime("%d/%m/%Y") if item.period_end else "sem data"
-        _mark(entries, flow, day, 1)
-        flow.append(Paragraph(day, styles["chart"]))
+        label = day
+        if item.period_end is not None and per_day.get(item.period_end, 0) > 1 and item.device:
+            label = f"{day} — {item.device}"
+        _mark(entries, flow, label, 1)
+        flow.append(Paragraph(_escape(label), styles["chart"]))
         file_path = root / item.path
         if not file_path.is_file():
             flow.append(Paragraph("Arquivo não encontrado.", styles["note"]))
@@ -556,21 +627,21 @@ def _daily_summary(
     return flow
 
 
-def _one_daily_per_day(dailies: list[HarvestItemRef], root: Path) -> list[HarvestItemRef]:
-    best: dict[date, HarvestItemRef] = {}
-    for item in dailies:
-        if item.period_end is None:
-            continue
-        current = best.get(item.period_end)
-        if current is None or _row_count(root / item.path) > _row_count(root / current.path):
-            best[item.period_end] = item
-    return [best[day] for day in sorted(best)]
-
-
-def _row_count(path: Path) -> int:
-    if not path.is_file():
-        return 0
-    return sum(table.total_rows for table in read_chart_tables(path))
+def _dailies_in_window(
+    dailies: list[HarvestItemRef],
+    start: date | None,
+    end: date | None,
+) -> list[HarvestItemRef]:
+    """Todos os diários de cada dia. Um arquivo no dia entra uma vez; vários entram todos."""
+    chosen = [
+        item
+        for item in dailies
+        if item.period_end is not None
+        and (start is None or item.period_end >= start)
+        and (end is None or item.period_end <= end)
+    ]
+    chosen.sort(key=lambda item: (item.period_end or date.min, item.device.lower(), item.name.lower()))
+    return chosen
 
 
 def _chart_flow(
